@@ -80,9 +80,9 @@ export async function removeAssignmentHandler(req, res, next) {
 export async function copyPreviousWeekHandler(req, res, next) {
   try {
     const requester = getRequesterUsername(req);
-    const { targetWeekStart, sourceWeekStart } = req.body || {};
+    const { targetWeekStart, sourceWeekStart, scope } = req.body || {};
     const result = await copyPreviousWeekRoster(
-      { targetWeekStart, sourceWeekStart },
+      { targetWeekStart, sourceWeekStart, scope },
       requester
     );
     res.json(result);

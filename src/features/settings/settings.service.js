@@ -11,6 +11,7 @@ const SETTINGS_FILE = path.join(DATA_DIR, "system_settings.json");
 
 const DEFAULT_SETTINGS = {
   criteriaEnabled: true, // Mặc định bật đánh giá tiêu chí
+  rosterAlertsEnabled: true, // Mặc định bật gửi Gmail & FCM cảnh báo lịch trợ giảng cho Admin
   updatedAt: new Date().toISOString(),
   updatedBy: "system",
 };

@@ -3,6 +3,7 @@ import { getSheetData, getSheetHeaders, updateSheetRow } from "../common/sheets.
 import { sendMail } from "../config/mailer.js";
 import { firebaseAdmin } from "../config/firebase.js";
 import { ENV } from "../config/env.js";
+import { checkAndNotifyEmptyTodayShifts } from "../features/ta-roster/taRoster.service.js";
 
 export function initReminderCronJobs() {
   // Gộp tác vụ kiểm tra nhắc việc định kỳ (Email & Web Push) thành 1 cron duy nhất mỗi phút
@@ -181,6 +182,19 @@ export function initReminderCronJobs() {
       console.error(`[CRON REMINDER ERROR] ${errMsg}`);
     }
   });
+
+  // Kiểm tra ca trực tối trống trợ giảng lúc 08:00 sáng Thứ 2 - Thứ 6 (giờ Việt Nam)
+  cron.schedule(
+    "0 8 * * 1-5",
+    async () => {
+      try {
+        await checkAndNotifyEmptyTodayShifts();
+      } catch (err) {
+        console.error("[CRON TA-ROSTER ERROR]", err?.message || err);
+      }
+    },
+    { timezone: "Asia/Ho_Chi_Minh" }
+  );
 
   console.log("[CRON] Reminder background jobs initialized successfully.");
 }

@@ -11,10 +11,13 @@ export function getSettingsHandler(req, res, next) {
 
 export function updateSettingsHandler(req, res, next) {
   try {
-    const { criteriaEnabled, updatedBy } = req.body;
+    const { criteriaEnabled, rosterAlertsEnabled, updatedBy } = req.body;
     const updates = {};
     if (criteriaEnabled !== undefined) {
       updates.criteriaEnabled = Boolean(criteriaEnabled);
+    }
+    if (rosterAlertsEnabled !== undefined) {
+      updates.rosterAlertsEnabled = Boolean(rosterAlertsEnabled);
     }
     if (updatedBy !== undefined) {
       updates.updatedBy = String(updatedBy);

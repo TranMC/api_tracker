@@ -11,6 +11,7 @@ import { sendMail } from "../../config/mailer.js";
 import { firebaseAdmin } from "../../config/firebase.js";
 import { ENV } from "../../config/env.js";
 import { normalizeUser } from "../auth/auth.service.js";
+import { getSettings } from "../settings/settings.service.js";
 
 const ROSTER_SHEET = "TARoster";
 const ROSTER_HEADERS = [
@@ -210,31 +211,102 @@ function findAccountByUsername(accounts, username) {
   return raw ? normalizeUser(raw) : null;
 }
 
-async function notifyAdminsOnCancel({ record, requester, reason, weekLocked, remainingCount }) {
+async function getAdminRecipients() {
+  const accounts = await getSheetData("accounts");
+  const adminAccounts = accounts.filter(
+    (acc) => String(acc.role || acc.Role || "").trim().toLowerCase() === "admin"
+  );
+
+  const adminEmailSet = new Set();
+  const adminUsernames = new Set();
+
+  for (const acc of adminAccounts) {
+    const uname = String(acc.username || "").trim().toLowerCase();
+    if (uname) adminUsernames.add(uname);
+    const email = String(acc.email || acc.Email || "").trim();
+    if (email && EMAIL_REGEX.test(email)) {
+      adminEmailSet.add(email);
+    }
+  }
+
+  if (adminEmailSet.size === 0 && ENV.EMAIL_USER && EMAIL_REGEX.test(ENV.EMAIL_USER.trim())) {
+    adminEmailSet.add(ENV.EMAIL_USER.trim());
+  }
+
+  return {
+    adminEmails: Array.from(adminEmailSet),
+    adminUsernames,
+  };
+}
+
+function getClientRosterLink(weekStart) {
+  const clientUrl =
+    (Array.isArray(ENV.CORS_ORIGINS) &&
+      ENV.CORS_ORIGINS.find((u) => typeof u === "string" && u.startsWith("https://"))) ||
+    (Array.isArray(ENV.CORS_ORIGINS) && ENV.CORS_ORIGINS[0]) ||
+    "http://localhost:5173";
+  const cleanClientUrl = String(clientUrl).replace(/\/+$/, "");
+  return `${cleanClientUrl}/dashboard?week=${encodeURIComponent(weekStart)}#ta-roster-section`;
+}
+
+async function sendAdminAlerts({ adminEmails, adminUsernames, subject, textBody, htmlBody, pushTitle, pushBody, link }) {
   let emailSent = false;
   let pushSent = false;
 
-  try {
-    const accounts = await getSheetData("accounts");
-    const adminAccounts = accounts.filter(
-      (acc) => String(acc.role || acc.Role || "").trim().toLowerCase() === "admin"
+  if (adminEmails.length > 0) {
+    const results = await Promise.allSettled(
+      adminEmails.map((to) =>
+        sendMail({
+          to,
+          subject,
+          text: textBody,
+          html: htmlBody,
+        })
+      )
     );
+    emailSent = results.some((r) => r.status === "fulfilled" && r.value !== null);
+  }
 
-    const adminEmailSet = new Set();
-    const adminUsernames = new Set();
+  if (firebaseAdmin && adminUsernames.size > 0) {
+    try {
+      const fcmRows = await getSheetData("FCMTokens");
+      const tokens = fcmRows
+        .filter(
+          (r) =>
+            r.token &&
+            adminUsernames.has(String(r.username || "").trim().toLowerCase())
+        )
+        .map((r) => r.token);
 
-    for (const acc of adminAccounts) {
-      const uname = String(acc.username || "").trim().toLowerCase();
-      if (uname) adminUsernames.add(uname);
-      const email = String(acc.email || acc.Email || "").trim();
-      if (email && EMAIL_REGEX.test(email)) {
-        adminEmailSet.add(email);
+      if (tokens.length > 0) {
+        const pushRes = await firebaseAdmin.messaging().sendEachForMulticast({
+          notification: {
+            title: pushTitle,
+            body: pushBody,
+          },
+          tokens,
+          webpush: {
+            fcmOptions: {
+              link,
+            },
+          },
+        });
+        pushSent = pushRes.successCount > 0;
       }
+    } catch (pushErr) {
+      console.warn("[TaRosterService] Push notification failed:", pushErr.message);
     }
+  }
 
-    if (adminEmailSet.size === 0 && ENV.EMAIL_USER && EMAIL_REGEX.test(ENV.EMAIL_USER.trim())) {
-      adminEmailSet.add(ENV.EMAIL_USER.trim());
+  return { emailSent, pushSent };
+}
+
+async function notifyAdminsOnCancel({ record, requester, reason, weekLocked, remainingCount }) {
+  try {
+    if (getSettings()?.rosterAlertsEnabled === false) {
+      return { emailSent: false, pushSent: false, skipped: true };
     }
+    const { adminEmails, adminUsernames } = await getAdminRecipients();
 
     const dt = parseYMD(record.date);
     const dayLabel = dt ? DAY_LABELS[dt.getDay()] || "" : "";
@@ -243,14 +315,7 @@ async function notifyAdminsOnCancel({ record, requester, reason, weekLocked, rem
     const taName = record.fullName || requester?.fullName || record.username;
     const timeCancelVN = formatTimestampVN(new Date());
     const weekStart = record.weekStart || (dt ? getMondayYMD(record.date) : "");
-
-    const clientUrl =
-      (Array.isArray(ENV.CORS_ORIGINS) &&
-        ENV.CORS_ORIGINS.find((u) => typeof u === "string" && u.startsWith("https://"))) ||
-      (Array.isArray(ENV.CORS_ORIGINS) && ENV.CORS_ORIGINS[0]) ||
-      "http://localhost:5173";
-    const cleanClientUrl = String(clientUrl).replace(/\/+$/, "");
-    const rosterLink = `${cleanClientUrl}/dashboard?week=${encodeURIComponent(weekStart)}#ta-roster-section`;
+    const rosterLink = getClientRosterLink(weekStart);
 
     const weekStatusLabel = weekLocked ? "Đã chốt" : "Chưa chốt";
     const reasonText = reason || "Không ghi lý do";
@@ -308,56 +373,132 @@ async function notifyAdminsOnCancel({ record, requester, reason, weekLocked, rem
       </div>
     `;
 
-    const emailList = Array.from(adminEmailSet);
-    if (emailList.length > 0) {
-      const results = await Promise.allSettled(
-        emailList.map((to) =>
-          sendMail({
-            to,
-            subject,
-            text: textBody,
-            html: htmlBody,
-          })
-        )
-      );
-      emailSent = results.some((r) => r.status === "fulfilled" && r.value !== null);
-    }
-
-    if (firebaseAdmin && adminUsernames.size > 0) {
-      try {
-        const fcmRows = await getSheetData("FCMTokens");
-        const tokens = fcmRows
-          .filter(
-            (r) =>
-              r.token &&
-              adminUsernames.has(String(r.username || "").trim().toLowerCase())
-          )
-          .map((r) => r.token);
-
-        if (tokens.length > 0) {
-          const pushRes = await firebaseAdmin.messaging().sendEachForMulticast({
-            notification: {
-              title: "Trợ giảng hủy ca trực",
-              body: `${taName} vừa hủy ${slotInfo.label} ngày ${dayLabel} ${dateVN}.`,
-            },
-            tokens,
-            webpush: {
-              fcmOptions: {
-                link: rosterLink,
-              },
-            },
-          });
-          pushSent = pushRes.successCount > 0;
-        }
-      } catch (pushErr) {
-        console.warn("[TaRosterService] Push notification failed:", pushErr.message);
-      }
-    }
+    return await sendAdminAlerts({
+      adminEmails,
+      adminUsernames,
+      subject,
+      textBody,
+      htmlBody,
+      pushTitle: "Trợ giảng hủy ca trực",
+      pushBody: `${taName} vừa hủy ${slotInfo.label} ngày ${dayLabel} ${dateVN}.`,
+      link: rosterLink,
+    });
   } catch (err) {
     console.warn("[TaRosterService] notifyAdminsOnCancel error:", err.message);
+    return { emailSent: false, pushSent: false };
+  }
+}
+
+export async function checkAndNotifyEmptyTodayShifts(dateOverride = null) {
+  if (getSettings()?.rosterAlertsEnabled === false) {
+    console.log("[CRON][TA-ROSTER] Bỏ qua cảnh báo thiếu trợ giảng vì Admin đã tắt nhận thông báo.");
+    return { skipped: true, reason: "alerts_disabled", emailSent: false, pushSent: false };
   }
 
-  return { emailSent, pushSent };
+  await initSheetsIfNeeded();
+  const targetDate = dateOverride ? String(dateOverride).trim() : getTodayVNString();
+  const dt = parseYMD(targetDate);
+  if (!dt) return { skipped: true, reason: "invalid_date" };
+
+  const dow = dt.getDay();
+  if (dow < 1 || dow > 5) {
+    return { skipped: true, reason: "weekend", date: targetDate };
+  }
+
+  const rawRoster = await getSheetData(ROSTER_SHEET, { bypassCache: true }).catch((err) => {
+    console.warn("[TaRosterService] Error reading TARoster in daily check:", err.message);
+    return [];
+  });
+
+  const todayRows = rawRoster
+    .filter((item) => item && item.id && String(item.date || "").trim() === targetDate)
+    .map(normalizeAssignmentRow);
+
+  const allSlots = Object.values(ROSTER_SLOTS_MAP);
+  const slotSummaries = allSlots.map((slot) => {
+    const assigned = todayRows.filter((r) => r.slotId === slot.id);
+    return { slot, assigned };
+  });
+
+  const emptySlots = slotSummaries.filter((s) => s.assigned.length === 0).map((s) => s.slot);
+  if (emptySlots.length === 0) {
+    console.log(`[CRON][TA-ROSTER] Ngày ${targetDate} cả 2 ca tối đã có trợ giảng trực.`);
+    return { date: targetDate, emptySlots: [], emailSent: false, pushSent: false };
+  }
+
+  const { adminEmails, adminUsernames } = await getAdminRecipients();
+  const dayLabel = DAY_LABELS[dow] || "";
+  const dateVN = targetDate.split("-").reverse().join("/");
+  const weekStart = getMondayYMD(targetDate);
+  const rosterLink = getClientRosterLink(weekStart);
+  const missingNames = emptySlots.map((s) => s.label).join(" và ");
+
+  const subject = `[EduTrack] Cảnh báo chưa có trợ giảng trực hôm nay - ${dayLabel} (${dateVN})`;
+
+  const textLines = [
+    `Cảnh báo lịch trực tối hôm nay (${dayLabel}, ${dateVN}) đang bị trống trợ giảng:`,
+    ...slotSummaries.map(({ slot, assigned }) =>
+      assigned.length === 0
+        ? `- ${slot.label}: CHƯA CÓ TRỢ GIẢNG (0/${MAX_TA_PER_SLOT})`
+        : `- ${slot.label}: ${assigned.map((a) => a.fullName || a.username).join(", ")} (${assigned.length}/${MAX_TA_PER_SLOT})`
+    ),
+    `- Mở lịch tuần để xếp người: ${rosterLink}`,
+  ];
+  const textBody = textLines.join("\n");
+
+  const tableRowsHtml = slotSummaries
+    .map(({ slot, assigned }) => {
+      const isEmpty = assigned.length === 0;
+      const statusText = isEmpty
+        ? `Chưa có trợ giảng (0/${MAX_TA_PER_SLOT})`
+        : `${assigned.map((a) => escapeHtml(a.fullName || a.username)).join(", ")} (${assigned.length}/${MAX_TA_PER_SLOT})`;
+      return `
+        <tr>
+          <td style="padding: 8px 0; color: #334155; font-weight: bold; border-bottom: 1px solid #f1f5f9;">${escapeHtml(slot.label)}</td>
+          <td style="padding: 8px 0; font-weight: bold; color: ${isEmpty ? "#dc2626" : "#059669"}; border-bottom: 1px solid #f1f5f9;">${statusText}</td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  const htmlBody = `
+    <div style="font-family: Arial, sans-serif; background: #f3f6fa; padding: 24px;">
+      <div style="max-width: 520px; margin: auto; background: #ffffff; border-radius: 12px; border: 1px solid #e2e8f0; padding: 24px;">
+        <h2 style="color: #d97706; margin: 0 0 12px; font-size: 18px;">Cảnh báo ca trực hôm nay chưa có trợ giảng</h2>
+        <p style="font-size: 14px; color: #334155; margin: 0 0 16px;">
+          Kiểm tra lịch trực tối <b>${escapeHtml(dayLabel)}, ${escapeHtml(dateVN)}</b> phát hiện có ca đang trống trợ giảng:
+        </p>
+        <table style="width: 100%; border-collapse: collapse; font-size: 14px; margin-bottom: 18px;">
+          ${tableRowsHtml}
+        </table>
+        <a href="${escapeHtml(rosterLink)}" style="display: inline-block; background: #0284c7; color: #ffffff; text-decoration: none; font-weight: bold; font-size: 14px; padding: 10px 18px; border-radius: 8px;">
+          Mở lịch tuần để phân công ngay
+        </a>
+        <p style="font-size: 12px; color: #94a3b8; margin-top: 20px;">— Hệ thống EduTrack (Nhắc tự động 08:00 sáng)</p>
+      </div>
+    </div>
+  `;
+
+  const notifyResult = await sendAdminAlerts({
+    adminEmails,
+    adminUsernames,
+    subject,
+    textBody,
+    htmlBody,
+    pushTitle: "Cảnh báo thiếu trợ giảng hôm nay",
+    pushBody: `${dayLabel} (${dateVN}) chưa có trợ giảng cho ${missingNames}.`,
+    link: rosterLink,
+  });
+
+  console.log(
+    `[CRON][TA-ROSTER] Đã cảnh báo thiếu trợ giảng ngày ${targetDate} (${emptySlots.map((s) => s.id).join(", ")}) — Email: ${notifyResult.emailSent}, Push: ${notifyResult.pushSent}`
+  );
+
+  return {
+    date: targetDate,
+    emptySlots: emptySlots.map((s) => s.id),
+    ...notifyResult,
+  };
 }
 
 export async function getWeekRoster(weekQuery) {
@@ -691,11 +832,27 @@ export async function removeRosterAssignment(
 }
 
 export async function copyPreviousWeekRoster(
-  { targetWeekStart, sourceWeekStart } = {},
+  { targetWeekStart, sourceWeekStart, scope } = {},
   requesterUsername
 ) {
   await initSheetsIfNeeded();
   const requester = await resolveRequester(requesterUsername);
+
+  const effectiveScope =
+    scope !== undefined && scope !== null && String(scope).trim() !== ""
+      ? String(scope).trim().toLowerCase() === "all"
+        ? "all"
+        : "self"
+      : requester.isAdmin
+      ? "all"
+      : "self";
+
+  if (effectiveScope === "all" && !requester.isAdmin) {
+    throw createHttpError(
+      403,
+      "Chỉ Quản trị viên (Admin) mới có quyền sao chép lịch của cả đội"
+    );
+  }
 
   const targetMonday = getMondayYMD(
     targetWeekStart ? String(targetWeekStart).trim() : getTodayVNString()
@@ -746,7 +903,7 @@ export async function copyPreviousWeekRoster(
     .map(normalizeAssignmentRow)
     .filter((item) => {
       const unameLower = item.username.toLowerCase();
-      if (!requester.isAdmin) {
+      if (effectiveScope === "self") {
         return unameLower === requester.username.toLowerCase();
       }
       return accountMap.has(unameLower);
@@ -754,6 +911,7 @@ export async function copyPreviousWeekRoster(
 
   if (sourceRows.length === 0) {
     return {
+      scope: effectiveScope,
       copiedCount: 0,
       skippedDuplicate: 0,
       skippedFull: 0,
@@ -841,6 +999,7 @@ export async function copyPreviousWeekRoster(
   }
 
   return {
+    scope: effectiveScope,
     copiedCount: created.length,
     skippedDuplicate,
     skippedFull,
