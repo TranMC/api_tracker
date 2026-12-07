@@ -14,7 +14,7 @@ export async function healthCheckHandler(req, res) {
     timestamp: new Date().toISOString(),
     uptimeSeconds: Math.floor(process.uptime()),
     environment: process.env.NODE_ENV || "production",
-    version: "1.8.0",
+    version: "1.11.0",
     system: {
       nodeVersion: process.version,
       platform: process.platform,
